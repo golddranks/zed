@@ -42,9 +42,35 @@ use std::{
     time::{Duration, Instant},
 };
 use std::{path::Path, process::Stdio};
-use util::{ConnectionResult, ResultExt, TryFutureExt, redact};
+use util::{ResultExt, TryFutureExt, redact};
+
+type ConnectionResult<O> = util::ConnectionResult<O, LspError>;
 
 const JSON_RPC_VERSION: &str = "2.0";
+
+#[derive(Debug)]
+pub enum LspError {
+    Error(anyhow::Error),
+    ServerCancelled { message: String, should_retry: bool },
+}
+
+impl std::fmt::Display for LspError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LspError::Error(e) => write!(f, "{}", e),
+            LspError::ServerCancelled { message, .. } => write!(f, "{}", message),
+        }
+    }
+}
+
+impl std::error::Error for LspError {}
+
+impl From<anyhow::Error> for LspError {
+    fn from(error: anyhow::Error) -> Self {
+        LspError::Error(error)
+    }
+}
+
 const CONTENT_LEN_HEADER: &str = "Content-Length: ";
 
 /// The default amount of time to wait while initializing or fetching LSP servers, in seconds.
@@ -62,7 +88,7 @@ const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 type NotificationHandler = Box<dyn Send + FnMut(Option<RequestId>, Value, &mut AsyncApp)>;
 type PendingRespondTasks = Arc<Mutex<HashMap<RequestId, Task<()>>>>;
-type ResponseHandler = Box<dyn Send + FnOnce(Result<String, Error>) -> Task<()>>;
+type ResponseHandler = Box<dyn Send + FnOnce(Result<String, ProtocolError>) -> Task<()>>;
 type IoHandler = Box<dyn Send + FnMut(IoKind, &str)>;
 
 /// Kind of language server stdio given to an IO handler.
@@ -241,7 +267,7 @@ struct AnyResponse<'a> {
     jsonrpc: &'a str,
     id: RequestId,
     #[serde(default)]
-    error: Option<Error>,
+    error: Option<ProtocolError>,
     #[serde(borrow)]
     result: Option<&'a RawValue>,
 }
@@ -262,7 +288,7 @@ struct Response<T> {
 enum LspResult<T> {
     #[serde(rename = "result")]
     Ok(Option<T>),
-    Error(Option<Error>),
+    Error(Option<ProtocolError>),
 }
 
 /// Language server protocol RPC notification message.
@@ -291,7 +317,7 @@ struct NotificationOrRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Error {
+struct ProtocolError {
     code: i64,
     message: String,
     #[serde(default)]
@@ -501,7 +527,7 @@ impl LanguageServer {
                         let response = AnyResponse {
                             jsonrpc: JSON_RPC_VERSION,
                             id: message_id,
-                            error: Some(Error {
+                            error: Some(ProtocolError {
                                 code: -32601,
                                 message: format!("Unrecognized method `{}`", msg.method),
                                 data: None,
@@ -1248,7 +1274,7 @@ impl LanguageServer {
                                         Err(error) => Response {
                                             jsonrpc: JSON_RPC_VERSION,
                                             id: id.clone(),
-                                            value: LspResult::Error(Some(Error {
+                                            value: LspResult::Error(Some(ProtocolError {
                                                 code: lsp_types::error_codes::REQUEST_FAILED,
                                                 message: error.to_string(),
                                                 data: None,
@@ -1272,7 +1298,7 @@ impl LanguageServer {
                                 jsonrpc: JSON_RPC_VERSION,
                                 id,
                                 result: None,
-                                error: Some(Error {
+                                error: Some(ProtocolError {
                                     code: -32700, // Parse error
                                     message: error.to_string(),
                                     data: None,
@@ -1436,10 +1462,27 @@ impl LanguageServer {
                                         Ok(deserialized) => Ok(deserialized),
                                         Err(error) => {
                                             log::error!("failed to deserialize response from language server: {}. response from language server: {:?}", error, response);
-                                            Err(error).context("failed to deserialize response")
+                                            Err(error).context("failed to deserialize response").map_err(Into::into)
                                         }
                                     }
-                                    Err(error) => Err(anyhow!("{}", error.message)),
+                                    Err(error) => {
+                                        if error.code == lsp_types::error_codes::SERVER_CANCELLED {
+                                            let should_retry = error.data
+                                                .as_ref()
+                                                .and_then(|data| {
+                                                    serde_json::from_value::<DiagnosticServerCancellationData>(data.clone()).ok()
+                                                })
+                                                .map(|d| d.retrigger_request)
+                                                .unwrap_or(false);
+
+                                            Err(LspError::ServerCancelled {
+                                                message: error.message,
+                                                should_retry,
+                                            })
+                                        } else {
+                                            Err(LspError::Error(anyhow!("{}", error.message)))
+                                        }
+                                    }
                                 };
                                 tx.send(response).ok();
                             })
@@ -1456,10 +1499,10 @@ impl LanguageServer {
         let started = Instant::now();
         LspRequest::new(id, async move {
             if let Err(e) = handle_response {
-                return ConnectionResult::Result(Err(e));
+                return ConnectionResult::Result(Err(LspError::Error(e)));
             }
             if let Err(e) = send {
-                return ConnectionResult::Result(Err(e));
+                return ConnectionResult::Result(Err(LspError::Error(e)));
             }
 
             let cancel_on_drop = util::defer(move || {
@@ -1499,7 +1542,7 @@ impl LanguageServer {
                                 handlers.remove(&RequestId::Int(id));
                                 ConnectionResult::Timeout
                             }
-                            Err(e) => ConnectionResult::Result(Err(e)),
+                            Err(e) => ConnectionResult::Result(Err(LspError::Error(e))),
                         }
                 }
             }

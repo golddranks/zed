@@ -22,6 +22,7 @@ use futures::Future;
 use itertools::Either;
 use paths::PathExt;
 use regex::Regex;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{LazyLock, OnceLock};
 use std::{
@@ -1026,23 +1027,24 @@ pub use self::shell::{
 };
 
 #[derive(Debug)]
-pub enum ConnectionResult<O> {
+pub enum ConnectionResult<O, E = anyhow::Error> {
     Timeout,
     ConnectionReset,
-    Result(anyhow::Result<O>),
+    Result(Result<O, E>),
 }
 
-impl<O> ConnectionResult<O> {
+impl<O, E: Into<anyhow::Error>> ConnectionResult<O, E> {
     pub fn into_response(self) -> anyhow::Result<O> {
         match self {
             ConnectionResult::Timeout => anyhow::bail!("Request timed out"),
             ConnectionResult::ConnectionReset => anyhow::bail!("Server reset the connection"),
-            ConnectionResult::Result(r) => r,
+            ConnectionResult::Result(Ok(r)) => Ok(r),
+            ConnectionResult::Result(Err(e)) => Err(e.into()),
         }
     }
 }
 
-impl<O> From<anyhow::Result<O>> for ConnectionResult<O> {
+impl<O> From<anyhow::Result<O>> for ConnectionResult<O, anyhow::Error> {
     fn from(result: anyhow::Result<O>) -> Self {
         ConnectionResult::Result(result)
     }
